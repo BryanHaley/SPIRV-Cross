@@ -19128,6 +19128,15 @@ string CompilerMSL::ensure_valid_name(string name, string pfx)
 const std::unordered_set<std::string> &CompilerMSL::get_reserved_keyword_set()
 {
 	static const unordered_set<string> keywords = {
+		// MGL: C++ keywords GLSL does not reserve; a GLSL variable named "new"
+		// or "and" is legal and breaks the MSL
+		"new", "delete", "operator", "typename", "friend", "virtual", "explicit", "mutable",
+		"private", "protected", "throw", "try", "catch", "typeid", "alignas", "alignof", "auto",
+		"char8_t", "char16_t", "char32_t", "wchar_t", "constexpr", "consteval", "constinit", "decltype",
+		"noexcept", "nullptr", "static_assert", "thread_local", "register", "concept", "requires",
+		"co_await", "co_yield", "co_return", "dynamic_cast", "static_cast", "reinterpret_cast",
+		"const_cast", "and", "or", "not", "xor", "bitand", "bitor", "compl", "and_eq", "or_eq",
+		"xor_eq", "not_eq",
 		"kernel",
 		"vertex",
 		"fragment",
@@ -19830,6 +19839,20 @@ string CompilerMSL::type_to_glsl(const SPIRType &type, uint32_t id, bool member)
 	// Vector or Matrix?
 	if (type.vecsize > 1)
 		type_name += to_string(type.vecsize);
+
+	// MGL: GLSL packs a shared vec3 array at 12 bytes an element; Metal's
+	// float3 takes 16, which pushes such arrays over the 32 KB limit
+	{
+		auto *wg = id ? maybe_get_backing_variable(id) : nullptr;
+		if (wg && wg->basevariable)
+			wg = &get<SPIRVariable>(wg->basevariable);
+		if (wg && wg->storage == StorageClassWorkgroup && !has_decoration(wg->self, DecorationBuiltIn) &&
+		    !type.array.empty() && type.vecsize == 3 &&
+		    type.columns == 1 &&
+		    (type.basetype == SPIRType::Float || type.basetype == SPIRType::Int ||
+		     type.basetype == SPIRType::UInt || type.basetype == SPIRType::Half))
+			type_name = "packed_" + type_name;
+	}
 
 	if (type.array.empty() || using_builtin_array())
 	{
