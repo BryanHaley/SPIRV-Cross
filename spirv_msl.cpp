@@ -10604,7 +10604,8 @@ bool CompilerMSL::prepare_access_chain_for_scalar_access(std::string &expr, cons
 		return true;
 	}
 
-	if (storage == StorageClassStorageBuffer || storage == StorageClassWorkgroup)
+	if (storage == StorageClassStorageBuffer || storage == StorageClassPhysicalStorageBuffer ||
+	    storage == StorageClassWorkgroup)
 	{
 		const char *addr_space = storage == StorageClassWorkgroup ? "threadgroup" : "device";
 		expr = join("((", addr_space, " ", type_to_glsl(type), "*)&", enclose_expression(expr), ")");
@@ -14801,10 +14802,12 @@ string CompilerMSL::to_function_args(const TextureFunctionArguments &args, bool 
 			}
 			else
 			{
-				farg_str +=
-				    ", uint(" +
-				    round_fp_tex_coords(to_extract_component_expression(args.coord, alt_coord_component), coord_is_fp) +
-				    ")";
+				// The layer clamps to the array; a negative float would wrap as a uint.
+				string layer =
+				    round_fp_tex_coords(to_extract_component_expression(args.coord, alt_coord_component), coord_is_fp);
+				if (coord_is_fp)
+					layer = "max(" + layer + ", 0.0)";
+				farg_str += ", uint(" + layer + ")";
 				if (imgtype.image.dim == DimSubpassData)
 				{
 					if (msl_options.multiview)
@@ -19567,7 +19570,10 @@ string CompilerMSL::to_qualifiers_glsl(uint32_t id)
 	if (type.storage == StorageClassTaskPayloadWorkgroupEXT)
 		quals += "object_data ";
 
-	if (type.storage == StorageClassWorkgroup || (var && variable_decl_is_remapped_storage(*var, StorageClassWorkgroup)))
+	// A local holding a pointer to threadgroup memory gets the qualifier from its pointer type.
+	bool local_pointer = var && var->storage == StorageClassFunction;
+	if ((type.storage == StorageClassWorkgroup && !local_pointer) ||
+	    (var && variable_decl_is_remapped_storage(*var, StorageClassWorkgroup)))
 		quals += "threadgroup ";
 
 	return quals;

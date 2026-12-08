@@ -4678,7 +4678,7 @@ bool Compiler::ActiveBuiltinHandler::handle(Op opcode, const uint32_t *args, uin
 	case OpInBoundsAccessChain:
 	case OpPtrAccessChain:
 	{
-		if (length < 4)
+		if (length < 3)
 			return false;
 
 		// Only consider global variables, cannot consider variables in functions yet, or other
