@@ -1752,6 +1752,28 @@ void CompilerMSL::retype_atomic_cube_images()
 
 string CompilerMSL::compile()
 {
+	if (msl_options.supports_msl_version(3, 2))
+	{
+		ir.for_each_typed_id<SPIRBlock>([&](uint32_t, const SPIRBlock &block) {
+			for (auto &i : block.ops)
+			{
+				auto op = static_cast<Op>(i.op);
+				const uint32_t *args = stream(i);
+				uint32_t sem = 0;
+				if ((op >= OpAtomicLoad && op <= OpAtomicXor) || op == OpAtomicFlagTestAndSet ||
+				    op == OpAtomicFlagClear || op == OpAtomicFMinEXT || op == OpAtomicFMaxEXT ||
+				    op == OpAtomicFAddEXT)
+					device_memory_coherent = true;
+				else if (op == OpMemoryBarrier)
+					sem = evaluate_constant_u32(args[1]);
+				else if (op == OpControlBarrier)
+					sem = evaluate_constant_u32(args[2]);
+				if (sem & (MemorySemanticsCrossWorkgroupMemoryMask | MemorySemanticsUniformMemoryMask))
+					device_memory_coherent = true;
+			}
+		});
+	}
+
 	replace_illegal_entry_point_names();
 	ir.fixup_reserved_names();
 	retype_atomic_cube_images();
@@ -6853,6 +6875,17 @@ void CompilerMSL::emit_custom_templates()
 			begin_scope();
 			statement("return elements[pos];");
 			end_scope();
+			if (device_memory_coherent)
+			{
+				statement("device coherent(device) T& operator [] (size_t pos) device coherent(device)");
+				begin_scope();
+				statement("return elements[pos];");
+				end_scope();
+				statement("constexpr const device coherent(device) T& operator [] (size_t pos) const device coherent(device)");
+				begin_scope();
+				statement("return elements[pos];");
+				end_scope();
+			}
 			statement("");
 			statement("constexpr const constant T& operator [] (size_t pos) const constant");
 			begin_scope();
@@ -12326,7 +12359,8 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		if (opcode != OpBitcast || is_pointer(type) || is_pointer(input_type))
 		{
 			string op;
-			auto input_expr = to_unpacked_expression(ops[2]);
+			// an access chain is its pointee, so take its address
+			auto input_expr = is_pointer(input_type) ? to_pointer_expression(ops[2]) : to_unpacked_expression(ops[2]);
 
 			if ((type.vecsize == 1 || is_pointer(type)) && (input_type.vecsize == 1 || is_pointer(input_type)))
 				op = join("reinterpret_cast<", type_to_glsl(type), ">(", input_expr, ")");
@@ -12964,6 +12998,12 @@ static bool storage_class_array_is_thread(StorageClass storage)
 bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rhs_id,
 								  StorageClass lhs_storage, StorageClass rhs_storage)
 {
+	// Memory behind a BDA pointer is device memory
+	if (lhs_storage == StorageClassPhysicalStorageBuffer)
+		lhs_storage = StorageClassStorageBuffer;
+	if (rhs_storage == StorageClassPhysicalStorageBuffer)
+		rhs_storage = StorageClassStorageBuffer;
+
 	// Allow Metal to use the array<T> template to make arrays a value type.
 	// This, however, cannot be used for threadgroup address specifiers, so consider the custom array copy as fallback.
 	bool lhs_is_thread_storage = storage_class_array_is_thread(lhs_storage);
@@ -13148,6 +13188,19 @@ bool CompilerMSL::maybe_emit_array_assignment(uint32_t id_lhs, uint32_t id_rhs)
 		}
 	}
 
+	// Through a BDA pointer the array is a spvUnsafeArray<> struct, which
+	// copies by assignment
+	if (type.storage == StorageClassPhysicalStorageBuffer && !msl_options.force_native_arrays)
+	{
+		auto &rhs_type = expression_type(id_rhs);
+		string rhs = is_pointer(rhs_type) && rhs_type.storage == StorageClassPhysicalStorageBuffer ?
+		                 to_dereferenced_expression(id_rhs) :
+		                 to_expression(id_rhs);
+		statement(to_dereferenced_expression(id_lhs), " = ", rhs, ";");
+		register_write(id_lhs);
+		return true;
+	}
+
 	auto lhs_storage = get_expression_effective_storage_class(id_lhs);
 	auto rhs_storage = get_expression_effective_storage_class(id_rhs);
 	if (!emit_array_copy(nullptr, id_lhs, id_rhs, lhs_storage, rhs_storage))
@@ -13172,6 +13225,12 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 		expected_type = to_unsigned_basetype(type.width);
 	else if (opcode == OpAtomicSMax || opcode == OpAtomicSMin)
 		expected_type = to_signed_basetype(type.width);
+	// Metal has no atomic_float in threadgroup memory; moving the bits through
+	// atomic_uint is the same
+	else if (type.basetype == SPIRType::Float && type.width == 32 &&
+	         ptr_type.storage == StorageClassWorkgroup &&
+	         (opcode == OpAtomicLoad || opcode == OpAtomicStore || opcode == OpAtomicExchange))
+		expected_type = SPIRType::UInt;
 
 	bool use_native_image_atomic;
 	if (msl_options.supports_msl_version(3, 1))
@@ -13190,6 +13249,26 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 	assert(type.storage != StorageClassImage || res_type);
 
 	bool is_atomic_compare_exchange_strong = op1_is_pointer && op1;
+
+	// MSL atomics are relaxed: acquire and release order come from a fence
+	// after and before the atomic (MSL 3.2), as seq_cst fences order both
+	string order_fence;
+	bool fence_before = false, fence_after = false;
+	if (msl_options.supports_msl_version(3, 2) && !use_native_image_atomic && mem_order_1)
+	{
+		uint32_t sem = evaluate_constant_u32(mem_order_1);
+		fence_before = (sem & (MemorySemanticsReleaseMask | MemorySemanticsAcquireReleaseMask |
+		                       MemorySemanticsSequentiallyConsistentMask)) != 0;
+		fence_after = (sem & (MemorySemanticsAcquireMask | MemorySemanticsAcquireReleaseMask |
+		                      MemorySemanticsSequentiallyConsistentMask)) != 0;
+		order_fence = join("atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, "
+		                   "memory_order_seq_cst, ",
+		                   ptr_type.storage == StorageClassWorkgroup ? "thread_scope_threadgroup" :
+		                                                               "thread_scope_device",
+		                   ");");
+	}
+	if (fence_before)
+		statement(order_fence);
 
 	bool check_discard = opcode != OpAtomicLoad && needs_frag_discard_checks() &&
 	                     ptr_type.storage != StorageClassWorkgroup;
@@ -13439,7 +13518,7 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 			exp += ")";
 		}
 
-		if (expected_type != type.basetype)
+		if (expected_type != type.basetype && strcmp(op, "atomic_store") != 0)
 			exp = bitcast_expression(type, expected_type, exp);
 
 		if (strcmp(op, "atomic_store") != 0)
@@ -13447,6 +13526,9 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 		else
 			statement(exp, ";");
 	}
+
+	if (fence_after)
+		statement(order_fence);
 
 	flush_all_atomic_capable_variables();
 }
@@ -16886,6 +16968,8 @@ string CompilerMSL::get_type_address_space(const SPIRType &type, uint32_t id, bo
 		// even if there are no writes. Just force const device.
 		if (entry_point_requires_const_device_buffers() && type.basetype != SPIRType::AtomicCounter)
 			addr_space = "const device";
+		else if (device_memory_coherent)
+			addr_space = "device coherent(device)";
 		else
 			addr_space = "device";
 		break;

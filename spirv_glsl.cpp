@@ -8695,7 +8695,9 @@ bool CompilerGLSL::expression_is_non_value_type_array(uint32_t value_type_id, ui
 	if (!backend.array_is_value_type)
 		return true;
 
-	if (!backend.array_is_value_type_in_buffer_blocks && maybe_get_backing_buffer_pointer(ptr))
+	if (!backend.array_is_value_type_in_buffer_blocks &&
+	    (maybe_get_backing_buffer_pointer(ptr) ||
+	     expression_type(ptr).storage == StorageClassPhysicalStorageBuffer))
 		return true;
 
 	auto *var = maybe_get_backing_variable(ptr);
@@ -11118,12 +11120,13 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 					if (flags & ACCESS_CHAIN_PTR_CHAIN_CAST_TO_SCALAR_BIT)
 					{
 						is_packed = true;
-						expr = join("*reinterpret_cast<device packed_", type_to_glsl(pointee_type),
-						            " *>(", intptr_expr, ")");
+						expr = join("(*reinterpret_cast<device packed_", type_to_glsl(pointee_type),
+						            " *>(", intptr_expr, "))");
 					}
 					else
 					{
-						expr = join("*reinterpret_cast<", type_to_glsl(ptr_type), ">(", intptr_expr, ")");
+						// Enclosed, as members may follow
+						expr = join("(*reinterpret_cast<", type_to_glsl(ptr_type), ">(", intptr_expr, "))");
 					}
 				}
 				else
@@ -13091,12 +13094,10 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		// We won't be able to tie the loaded expression to a flushable memory declaration,
 		// so have to block forwarding early.
 		// If the BDA expression is loaded from a memory declaration, the memory declaration decides.
-		if (forward && expression_type(ptr).storage == StorageClassPhysicalStorageBuffer &&
-			!maybe_get_backing_variable(ptr) &&
-			!maybe_get_backing_buffer_pointer(ptr))
-		{
+		// A store through another BDA pointer may change the memory without
+		// flushing this expression, whatever the pointer was loaded from.
+		if (forward && expression_type(ptr).storage == StorageClassPhysicalStorageBuffer)
 			forward = false;
-		}
 
 		// If loading a non-native row-major matrix, mark the expression as need_transpose.
 		bool need_transpose = false;
@@ -20892,6 +20893,10 @@ uint32_t CompilerGLSL::get_accumulated_member_location(const SPIRVariable &var, 
 
 StorageClass CompilerGLSL::get_expression_effective_storage_class(uint32_t ptr)
 {
+	// A BDA pointer's memory is its own, whatever variable the pointer came from
+	if (expression_type(ptr).storage == StorageClassPhysicalStorageBuffer)
+		return StorageClassPhysicalStorageBuffer;
+
 	auto *var = maybe_get_backing_variable(ptr);
 
 	// If the expression has been lowered to a temporary, we need to use the Generic storage class.

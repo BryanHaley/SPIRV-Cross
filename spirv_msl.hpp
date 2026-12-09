@@ -1402,6 +1402,10 @@ protected:
 	bool is_rasterization_disabled = false;
 	bool has_descriptor_side_effects_buffer = false;
 	bool capture_output_to_buffer = false;
+	// MGL: device memory is coherent(device) (MSL 3.2) when the shader has
+	// atomics or device memory barriers, which only then order plain device
+	// writes across threadgroups
+	bool device_memory_coherent = false;
 	bool needs_swizzle_buffer_def = false;
 	bool used_swizzle_buffer = false;
 	bool used_texture_params = false;
