@@ -14366,7 +14366,7 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 		if (has_texture_param_arg(arg_type, arg.id))
 		{
 			add_texture_param_typedefs();
-			decl += join(", constant spvTexParam& ", to_name(arg.id), "TexP");
+			decl += join(", constant spvTexParam", arg_type.array.empty() ? "& " : "* ", to_name(arg.id), "TexP");
 		}
 
 		if (&arg != &func.arguments.back())
@@ -15269,19 +15269,44 @@ string CompilerMSL::ms_storage_layer(uint32_t img, const string &coord, uint32_t
 	return join("uint(", coord, ".z) * ", ms_storage_samples(img), " + ", sample);
 }
 
-// MGL: the spvTexParam record for a sampled texture, or "" when there is none
+// MGL: the spvTexParam record for a sampled texture, or "" when there is none.
+// An array of textures has a record per element, one after another: an
+// element names its own, and the array itself is a pointer to the first.
 string CompilerMSL::texture_param_expression(uint32_t img)
 {
 	if (!msl_options.texture_params || !current_function)
 		return "";
 
-	if (current_function->self != ir.default_entry_point)
+	bool helper = current_function->self != ir.default_entry_point;
+	auto *var = maybe_get_backing_variable(img);
+
+	// a local copy of a parameter leads back to the parameter
+	if (helper && var && var->static_expression)
+		if (auto *from = maybe_get_backing_variable(var->static_expression))
+			var = from;
+
+	// which element of an array this is, as the "[n]" its expression ends in
+	string element;
+	bool in_array = false;
+	if (var)
 	{
-		auto *var = maybe_get_backing_variable(img);
-		// a local copy of a parameter leads back to the parameter
-		if (var && var->static_expression)
-			if (auto *from = maybe_get_backing_variable(var->static_expression))
-				var = from;
+		auto &held = get<SPIRType>(var->basetype);
+		in_array = !held.array.empty() &&
+		           (held.basetype == SPIRType::SampledImage || held.basetype == SPIRType::Image);
+	}
+	bool whole = in_array && !expression_type(img).array.empty();
+	if (in_array && !whole)
+	{
+		// a pass that will be run again may not have the expression yet:
+		// the first element stands in, as a record of the right kind
+		auto *combined = maybe_get<SPIRCombinedImageSampler>(img);
+		string expr = to_expression(combined ? uint32_t(combined->image) : img, false);
+		auto at = expr.find('[');
+		element = at == string::npos ? string("[0]") : expr.substr(at);
+	}
+
+	if (helper)
+	{
 		uint32_t id = var ? uint32_t(var->self) : img;
 		for (auto &arg : current_function->arguments)
 		{
@@ -15290,13 +15315,12 @@ string CompilerMSL::texture_param_expression(uint32_t img)
 			if (same && has_texture_param_arg(get<SPIRType>(arg.type), arg.id))
 			{
 				add_texture_param_typedefs();
-				return to_name(arg.id) + "TexP";
+				return to_name(arg.id) + "TexP" + element;
 			}
 		}
 		return "";
 	}
 
-	auto *var = maybe_get_backing_variable(img);
 	if (!var)
 		return "";
 
@@ -15306,6 +15330,8 @@ string CompilerMSL::texture_param_expression(uint32_t img)
 
 	uint32_t slot = get_metal_resource_index(*var, SPIRType::Image);
 	add_texture_param_typedefs();
+	if (in_array)
+		return join("(&spvTexParams[", slot, "])", element);
 	return join("spvTexParams[", slot, "]");
 }
 
@@ -15373,13 +15399,14 @@ bool CompilerMSL::has_texture_param_arg(const SPIRType &type, uint32_t id) const
 {
 	return msl_options.texture_params &&
 	       (type.basetype == SPIRType::Image || type.basetype == SPIRType::SampledImage) &&
-	       type.image.dim != DimBuffer && type.array.empty() &&
+	       type.image.dim != DimBuffer &&
 	       !has_extended_decoration(id, SPIRVCrossDecorationDynamicImageSampler);
 }
 
 void CompilerMSL::add_texture_param_typedefs()
 {
 	add_typedef_line("struct spvTexParam { float lodBias; uint border; uint2 pad; uint4 borderBits; };");
+	add_typedef_line("constant spvTexParam spvTexParamNone = { 0.0, 0u, uint2(0u), uint4(0u) };");
 	add_typedef_line("template<typename T> inline vec<T, 4> spvTexBorder(vec<T, 4> v, constant spvTexParam& p, "
 	                 "float3 c) { bool3 o = c < 0.0 || c >= 1.0; if ((((p.border & 1u) != 0u) && o.x) || "
 	                 "(((p.border & 2u) != 0u) && o.y) || (((p.border & 4u) != 0u) && o.z)) "
@@ -15852,8 +15879,14 @@ string CompilerMSL::to_func_call_arg(const SPIRFunction::Parameter &arg, uint32_
 
 	if (has_texture_param_arg(get<SPIRType>(arg.type), arg.id))
 	{
+		// a temporary cannot be handed to a constant reference
 		string param = texture_param_expression(var_id ? var_id : id);
-		arg_str += ", " + (param.empty() ? string("spvTexParam{}") : param);
+		if (param.empty())
+		{
+			add_texture_param_typedefs();
+			param = get<SPIRType>(arg.type).array.empty() ? "spvTexParamNone" : "&spvTexParamNone";
+		}
+		arg_str += ", " + param;
 	}
 
 	// Emulate texture2D atomic operations
