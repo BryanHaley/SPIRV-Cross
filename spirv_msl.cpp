@@ -16920,6 +16920,21 @@ bool CompilerMSL::is_tesc_shader() const
 	return get_execution_model() == ExecutionModelTessellationControl;
 }
 
+// MGL: the evaluation stage's raw input buffers, which the entry point
+// declares as plain const device pointers
+bool CompilerMSL::is_raw_tese_input(const SPIRVariable *var) const
+{
+	if (!var || !is_tese_shader() || !msl_options.raw_buffer_tese_input)
+		return false;
+
+	if (var->storage == StorageClassInput)
+		return true;
+
+	auto *base = var->basevariable ? maybe_get<SPIRVariable>(var->basevariable) : nullptr;
+	return base && (base->storage == StorageClassInput || base->self == stage_in_ptr_var_id ||
+	                base->self == patch_stage_in_var_id);
+}
+
 bool CompilerMSL::is_tese_shader() const
 {
 	return get_execution_model() == ExecutionModelTessellationEvaluation;
@@ -17001,7 +17016,7 @@ string CompilerMSL::get_type_address_space(const SPIRType &type, uint32_t id, bo
 		// even if there are no writes. Just force const device.
 		if (entry_point_requires_const_device_buffers() && type.basetype != SPIRType::AtomicCounter)
 			addr_space = "const device";
-		else if (device_memory_coherent)
+		else if (device_memory_coherent && !is_raw_tese_input(var))
 			addr_space = "device coherent(device)";
 		else
 			addr_space = "device";

@@ -1074,6 +1074,7 @@ protected:
 
 	bool is_tesc_shader() const;
 	bool is_tese_shader() const;
+	bool is_raw_tese_input(const SPIRVariable *var) const;
 	bool is_mesh_shader() const;
 
 	void preprocess_op_codes();
