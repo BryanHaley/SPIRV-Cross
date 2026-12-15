@@ -594,6 +594,13 @@ public:
 		// MGL: when not ~0u, a fragment shader reading gl_PointCoord takes a uint
 		// at this buffer index, and turns the coordinate upside down when it is set
 		uint32_t point_coord_flip_buffer_index = ~0u;
+		// MGL: when not ~0u, a vertex or evaluation stage that rasterises takes a
+		// uint2 at this buffer index. x holds a float: its size is the point
+		// size, and when it is negative a shader that writes gl_PointSize keeps
+		// its own. y has a bit per enabled clip distance; the others don't clip.
+		// A fragment stage with layout(origin_upper_left) takes a uint there
+		// instead: the render target's height when its rows run bottom up, else 0.
+		uint32_t raster_state_buffer_index = ~0u;
 		// MGL: a multisampled storage image is a 2D array texture with one layer
 		// per sample, layer * samples + sample for an arrayed one, the sample
 		// count coming from the texture's spvTexParam
@@ -1426,8 +1433,13 @@ protected:
 	bool needs_helper_invocation = false;
 	bool needs_workgroup_zero_init = false;
 	bool needs_point_size_output = false;
+	bool needs_point_size_param() const;
+	bool stores_point_size();
+	bool needs_raster_state_param() const;
+	bool needs_frag_height_param() const;
 	bool writes_to_depth = false;
 	bool writes_to_point_size = false;
+	bool shader_point_size = false;
 	std::string qual_pos_var_name;
 	std::string qual_viewport_idx_var_name;
 	std::string stage_in_var_name = "in";

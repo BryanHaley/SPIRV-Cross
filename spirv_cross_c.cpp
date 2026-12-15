@@ -824,6 +824,10 @@ spvc_result spvc_compiler_options_set_uint(spvc_compiler_options options, spvc_c
 		options->msl.point_coord_flip_buffer_index = value;
 		break;
 
+	case SPVC_COMPILER_OPTION_MSL_RASTER_STATE_BUFFER_INDEX:
+		options->msl.raster_state_buffer_index = value;
+		break;
+
 	case SPVC_COMPILER_OPTION_MSL_MS_STORAGE_IMAGE_LAYERS:
 		options->msl.ms_storage_image_layers = value != 0;
 		break;

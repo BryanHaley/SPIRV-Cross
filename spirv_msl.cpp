@@ -255,8 +255,57 @@ bool CompilerMSL::builtin_translates_to_nonarray(BuiltIn builtin) const
 	return (builtin == BuiltInSampleMask);
 }
 
+// MGL: the shader reaches gl_PointSize itself; every vertex shader's output
+// block declares it
+bool CompilerMSL::stores_point_size()
+{
+	bool found = false;
+
+	// a function other than main is handed the whole block, point size and all
+	auto holds_point_size = [&](const SPIRType &type) {
+		for (uint32_t m = 0; type.basetype == SPIRType::Struct && m < type.member_types.size(); m++)
+			if (has_member_decoration(type.self, m, DecorationBuiltIn) &&
+			    get_member_decoration(type.self, m, DecorationBuiltIn) == BuiltInPointSize)
+				return true;
+		return false;
+	};
+
+	ir.for_each_typed_id<SPIRFunction>([&](uint32_t self, SPIRFunction &func) {
+		for (auto block_id : func.blocks)
+			for (auto &i : get<SPIRBlock>(block_id).ops)
+			{
+				auto op = static_cast<Op>(i.op);
+				const uint32_t *args = stream(i);
+
+				if (op == OpStore && has_decoration(args[0], DecorationBuiltIn) &&
+				    get_decoration(args[0], DecorationBuiltIn) == BuiltInPointSize)
+					found = true;
+				else if ((op == OpAccessChain || op == OpInBoundsAccessChain) && i.length >= 4)
+				{
+					auto *var = maybe_get<SPIRVariable>(args[2]);
+					auto *idx = maybe_get<SPIRConstant>(args[3]);
+
+					if (var && var->storage == StorageClassOutput)
+					{
+						auto &type = get_variable_data_type(*var);
+						uint32_t m = idx ? idx->scalar() : 0;
+
+						if (self != ir.default_entry_point && holds_point_size(type))
+							found = true;
+						else if (idx && type.basetype == SPIRType::Struct && m < type.member_types.size() &&
+						         has_member_decoration(type.self, m, DecorationBuiltIn) &&
+						         get_member_decoration(type.self, m, DecorationBuiltIn) == BuiltInPointSize)
+							found = true;
+					}
+				}
+			}
+	});
+	return found;
+}
+
 void CompilerMSL::build_implicit_builtins()
 {
+	shader_point_size = stores_point_size();
 	bool need_sample_pos = active_input_builtins.get(BuiltInSamplePosition);
 	bool need_vertex_params = capture_output_to_buffer && get_execution_model() == ExecutionModelVertex &&
 	                          !msl_options.vertex_for_tessellation;
@@ -288,8 +337,9 @@ void CompilerMSL::build_implicit_builtins()
 	    get_execution_model() == ExecutionModelFragment && !uses_explicit_early_fragment_test() && need_subpass_input &&
 	    msl_options.enable_frag_depth_builtin && msl_options.input_attachment_is_ds_attachment;
 	needs_point_size_output =
-	    msl_options.enable_point_size_builtin && msl_options.enable_point_size_default &&
-	    entry_point_is_vertex();
+	    (msl_options.enable_point_size_builtin && msl_options.enable_point_size_default &&
+	     entry_point_is_vertex()) ||
+	    needs_point_size_param();
 
 	if (need_subpass_input || need_sample_pos || need_subgroup_mask || need_vertex_params || need_tesc_params ||
 	    need_tese_params || need_multiview || need_dispatch_base || need_vertex_base_params || need_grid_params ||
@@ -16047,13 +16097,62 @@ string CompilerMSL::convert_row_major_matrix(string exp_str, const SPIRType &exp
 	}
 }
 
+// MGL: a rasterising vertex or evaluation stage gets its point size and clip
+// distance enables from GL state
+bool CompilerMSL::needs_raster_state_param() const
+{
+	auto model = get_execution_model();
+
+	if (msl_options.raster_state_buffer_index == ~0u || is_rasterization_disabled || capture_output_to_buffer)
+		return false;
+	if (model != ExecutionModelVertex && model != ExecutionModelTessellationEvaluation)
+		return false;
+	return true;
+}
+
+// MGL: a fragment stage that counts gl_FragCoord from the top
+bool CompilerMSL::needs_frag_height_param() const
+{
+	return msl_options.raster_state_buffer_index != ~0u && get_execution_model() == ExecutionModelFragment &&
+	       get_entry_point().flags.get(ExecutionModeOriginUpperLeft) && active_input_builtins.get(BuiltInFragCoord);
+}
+
+// One that writes a layer or viewport and no point size gets none: Metal
+// refuses a point size on a line or triangle pipeline with a set class.
+bool CompilerMSL::needs_point_size_param() const
+{
+	if (!needs_raster_state_param())
+		return false;
+	if ((active_output_builtins.get(BuiltInLayer) || active_output_builtins.get(BuiltInViewportIndex)) &&
+	    !active_output_builtins.get(BuiltInPointSize))
+		return false;
+	return true;
+}
+
 // Called automatically at the end of the entry point function
 void CompilerMSL::emit_fixup()
 {
 	if (stage_out_var_id && !capture_output_to_buffer)
 	{
-		if (needs_point_size_output && !writes_to_point_size)
+		if (needs_point_size_param())
+		{
+			// GL's point size matters only for point draws
+			statement("#if gl_MGLPoints");
+			if (shader_point_size)
+				statement("if (as_type<float>(spvRasterState.x) > 0.0)");
+			statement(builtin_to_glsl(BuiltInPointSize, StorageClassOutput), " = abs(as_type<float>(spvRasterState.x));");
+			statement("#endif");
+		}
+		else if (needs_point_size_output && !writes_to_point_size)
 			statement(builtin_to_glsl(BuiltInPointSize, StorageClassOutput), " = ", format_float(msl_options.default_point_size), ";");
+
+		if (needs_raster_state_param() && active_output_builtins.get(BuiltInClipDistance))
+		{
+			auto clip = builtin_to_glsl(BuiltInClipDistance, StorageClassOutput);
+			statement("for (uint spvClip = 0; spvClip < sizeof(", clip, ") / sizeof(float); spvClip++)");
+			statement("    if ((spvRasterState.y & (1u << spvClip)) == 0)");
+			statement("        ", clip, "[spvClip] = 1.0;");
+		}
 
 		if (is_vertex_like_shader() && !qual_pos_var_name.empty())
 		{
@@ -16323,10 +16422,19 @@ void CompilerMSL::emit_struct_member(const SPIRType &type, uint32_t member_type_
 		}
 	}
 
+	// MGL: the point size the shader doesn't write, see emit_fixup
+	bool fence = !shader_point_size && needs_point_size_param() && is_member_builtin(type, index, &builtin) &&
+	             builtin == BuiltInPointSize && stage_out_var_id &&
+	             type.self == get_stage_out_struct_type().self;
+
+	if (fence)
+		statement("#if gl_MGLPoints");
 	// Handle HLSL-style 0-based vertex/instance index.
 	builtin_declaration = true;
 	statement(to_struct_member(type, member_type_id, index, qualifier));
 	builtin_declaration = false;
+	if (fence)
+		statement("#endif");
 }
 
 // Return a MSL qualifier for the specified function attribute member
@@ -17402,6 +17510,20 @@ void CompilerMSL::entry_point_args_builtin(string &ep_args)
 		ep_args += join("constant uint& spvPointCoordFlip [[buffer(", msl_options.point_coord_flip_buffer_index, ")]]");
 	}
 
+	if (needs_raster_state_param())
+	{
+		if (!ep_args.empty())
+			ep_args += ", ";
+		ep_args += join("constant uint2& spvRasterState [[buffer(", msl_options.raster_state_buffer_index, ")]]");
+	}
+
+	if (needs_frag_height_param())
+	{
+		if (!ep_args.empty())
+			ep_args += ", ";
+		ep_args += join("constant uint& spvFragHeight [[buffer(", msl_options.raster_state_buffer_index, ")]]");
+	}
+
 	if (capture_output_to_buffer)
 	{
 		// Add parameters to hold the indirect draw parameters and the shader output. This has to be handled
@@ -18215,6 +18337,21 @@ void CompilerMSL::fix_up_shader_inputs_outputs()
 					entry_func.fixup_hooks_in.push_back([=]() {
 						statement(to_expression(var_id), ".xy += get_sample_position(",
 						          to_expression(builtin_sample_id_id), ") - 0.5;");
+					});
+				}
+				// MGL: layout(origin_upper_left) and pixel_center_integer
+				if (needs_frag_height_param())
+				{
+					entry_func.fixup_hooks_in.push_back([=]() {
+						statement("if (spvFragHeight != 0)");
+						statement("    ", to_expression(var_id), ".y = float(spvFragHeight) - ", to_expression(var_id), ".y;");
+					});
+				}
+				if (msl_options.raster_state_buffer_index != ~0u &&
+				    get_entry_point().flags.get(ExecutionModePixelCenterInteger))
+				{
+					entry_func.fixup_hooks_in.push_back([=]() {
+						statement(to_expression(var_id), ".xy -= 0.5;");
 					});
 				}
 				break;
