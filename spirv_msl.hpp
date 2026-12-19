@@ -583,6 +583,10 @@ public:
 		// (pad.y words on from it; 0 for a unit that is not sparse)
 		bool sparse_image_guards = false;
 
+		// MGL: storage image reads, writes and atomics outside the image are
+		// invalid (GL 4.6 8.26): reads give zero, writes and atomics do nothing
+		bool image_bounds_guards = false;
+
 		// MGL: tessellation factors written as floats in quad layout, for a
 		// control stage whose levels are read by MGL rather than Metal
 		bool float_tess_factors = false;
@@ -1015,6 +1019,7 @@ protected:
 	void emit_subgroup_float_op(uint32_t result_type, uint32_t result_id, uint32_t op0, const char *op);
 	bool subgroup_builtins_missing() const;
 	std::string interface_element_access(uint32_t type_id, uint32_t index) const;
+	void add_spv_border_cover();
 	std::string to_texture_op(const Instruction &i, bool sparse, bool *forward,
 	                          SmallVector<uint32_t> &inherited_expressions) override;
 	void emit_fixup() override;
@@ -1419,6 +1424,8 @@ protected:
 	bool used_texture_params = false;
 	std::string texture_param_expression(uint32_t img);
 	std::string sparse_image_guard(uint32_t img, uint32_t coord);
+	std::string image_bounds_guard(uint32_t img, uint32_t coord);
+	std::string storage_image_skip(uint32_t img, uint32_t coord);
 	std::unordered_map<uint32_t, std::string> texel_pointer_guards; // MGL: texel pointer -> sparse guard
 	bool has_texture_param_arg(const SPIRType &type, uint32_t id) const;
 	void add_texture_param_typedefs();

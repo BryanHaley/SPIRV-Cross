@@ -2066,8 +2066,10 @@ void CompilerMSL::preprocess_op_codes()
 	// build_implicit_builtins() hasn't run yet, and in fact, this needs to execute
 	// before then so that gl_SampleID will get added; so we also need to check if
 	// that function would add gl_FragCoord.
+	// MGL: and a per-sample shader reading gl_SampleMaskIn sees only its own sample
 	if (preproc.needs_sample_id || msl_options.force_sample_rate_shading ||
 	    (is_sample_rate() && (active_input_builtins.get(BuiltInFragCoord) ||
+	                          active_input_builtins.get(BuiltInSampleMask) ||
 	                          (need_subpass_input_ms && !msl_options.use_framebuffer_fetch_subpasses))))
 		needs_sample_id = true;
 	if (preproc.needs_helper_invocation || active_input_builtins.get(BuiltInHelperInvocation))
@@ -8436,7 +8438,8 @@ void CompilerMSL::emit_custom_functions()
 
 		case SPVFuncImplSubgroupScan:
 			// Metal only scans sums and products. The rest walk the active
-			// lanes below this one; every lane runs every shuffle.
+			// lanes below this one; every lane runs every shuffle. Apple GPUs
+			// are 32 wide, and a shuffle past the last lane is undefined.
 			statement("struct spvScanMin { template<typename T> static T op(T a, T b) { return min(a, b); } };");
 			statement("struct spvScanMax { template<typename T> static T op(T a, T b) { return max(a, b); } };");
 			statement("struct spvScanAnd { template<typename T> static T op(T a, T b) { return a & b; } };");
@@ -8450,7 +8453,7 @@ void CompilerMSL::emit_custom_functions()
 			begin_scope();
 			statement("ulong mask = ulong(simd_active_threads_mask());");
 			statement("T r = identity;");
-			statement("for (ushort j = 0; j < 64; j++)");
+			statement("for (ushort j = 0; j < 32; j++)");
 			begin_scope();
 			statement("T s = simd_shuffle(value, j);");
 			statement("if ((j & ~(size - 1)) == (lid & ~(size - 1)) && ((mask >> j) & 1ul) != 0)");
@@ -8464,7 +8467,7 @@ void CompilerMSL::emit_custom_functions()
 			begin_scope();
 			statement("ulong mask = ulong(simd_active_threads_mask());");
 			statement("T r = identity;");
-			statement("for (ushort j = 0; j < 64; j++)");
+			statement("for (ushort j = 0; j < 32; j++)");
 			begin_scope();
 			statement("T s = simd_shuffle(value, j);");
 			statement("if ((j < lid || (inclusive && j == lid)) && ((mask >> j) & 1ul) != 0)");
@@ -8481,7 +8484,7 @@ void CompilerMSL::emit_custom_functions()
 			begin_scope();
 			statement("ulong mask = ulong(simd_ballot(true));");
 			statement("uint rank = simd_prefix_exclusive_sum(1u);");
-			statement("for (uint j = 0; j < 64; j++)");
+			statement("for (uint j = 0; j < 32; j++)");
 			begin_scope();
 			statement("if (((mask >> j) & 1ul) != 0)");
 			begin_scope();
@@ -11534,16 +11537,20 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 
 		{
 			string guard = sparse_image_guard(img_id, ops[3]);
+			string outside = image_bounds_guard(img_id, ops[3]);
 			emit_texture_op(instruction, false);
-			// an uncommitted texel reads as zero
-			if (!guard.empty())
+			// an uncommitted texel reads as zero, and a texel outside the image as all zeros
+			if (!guard.empty() || !outside.empty())
 			{
 				auto &rtype = get<SPIRType>(ops[0]);
 				bool done = to_expression(ops[1]) == to_name(ops[1]);
 				string read = to_enclosed_expression(ops[1]);
-				string guarded = join("(", guard, " ? ",
+				string guarded = guard.empty() ? read :
+				                 join("(", guard, " ? ",
 				                      sparse_zero_texel(get<SPIRType>(type.self), type_to_glsl(rtype), rtype.vecsize),
 				                      " : ", read, ")");
+				if (!outside.empty())
+					guarded = join("(", outside, " ? ", type_to_glsl(rtype), "(0) : ", guarded, ")");
 				// the read happens here, not later where it is used: a write
 				// to the image may come in between
 				if (done)
@@ -11593,7 +11600,7 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 				string c = join("(", coord, ")");
 				coord = join("uint3(", c, ".xy, ", ms_storage_layer(ops[2], c, ops[4], ptr_img.image.arrayed), ")");
 			}
-			string guard = sparse_image_guard(ops[2], ops[3]);
+			string guard = storage_image_skip(ops[2], ops[3]);
 			if (!guard.empty())
 				texel_pointer_guards[id] = guard;
 			auto &e =
@@ -11662,7 +11669,7 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 				sample = *opt;
 			string coord = to_enclosed_expression(coord_id);
 			string layer = sample ? ms_storage_layer(img_id, coord, sample, img_type.image.arrayed) : string("0u");
-			string guard = sparse_image_guard(img_id, coord_id);
+			string guard = storage_image_skip(img_id, coord_id);
 			statement(guard.empty() ? string() : join("if (!", guard, ") "),
 			          to_expression(img_id), ".write(", remap_swizzle(store_type, texel_type.vecsize, to_expression(texel_id)),
 			          ", uint2(", coord, ".xy), ", layer, ");");
@@ -11679,8 +11686,8 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		args.lod = lod;
 
 		string expr;
-		string guard = sparse_image_guard(img_id, coord_id);
-		// a write to an uncommitted texel goes nowhere
+		string guard = storage_image_skip(img_id, coord_id);
+		// a write outside the image or to an uncommitted texel goes nowhere
 		if (!guard.empty())
 			expr = join("if (!", guard, ") ");
 		if (needs_frag_discard_checks())
@@ -13277,8 +13284,9 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 		expected_type = to_signed_basetype(type.width);
 	// Metal has no atomic_float in threadgroup memory; moving the bits through
 	// atomic_uint is the same
+	// MGL: nor float atomics on textures, whose storage is R32Uint underneath
 	else if (type.basetype == SPIRType::Float && type.width == 32 &&
-	         ptr_type.storage == StorageClassWorkgroup &&
+	         (ptr_type.storage == StorageClassWorkgroup || ptr_type.storage == StorageClassImage) &&
 	         (opcode == OpAtomicLoad || opcode == OpAtomicStore || opcode == OpAtomicExchange))
 		expected_type = SPIRType::UInt;
 
@@ -13370,7 +13378,8 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 	{
 		auto obj_expression = to_expression(obj);
 		auto split_index = obj_expression.find_first_of('@');
-		bool needs_reinterpret = opcode == OpAtomicUMax || opcode == OpAtomicUMin || opcode == OpAtomicSMax || opcode == OpAtomicSMin;
+		bool needs_reinterpret = opcode == OpAtomicUMax || opcode == OpAtomicUMin || opcode == OpAtomicSMax ||
+		                         opcode == OpAtomicSMin || type.basetype == SPIRType::Float;
 		needs_reinterpret &= type.basetype != expected_type;
 		SPIRVariable *backing_var = nullptr;
 
@@ -13383,6 +13392,14 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 		{
 			auto coord = obj_expression.substr(split_index + 1);
 			auto image_expr = obj_expression.substr(0, split_index);
+
+			// MGL: an earlier write by this invocation has to land first, as
+			// before a read
+			if (msl_options.readwrite_texture_fences)
+			{
+				add_spv_func_and_recompile(SPVFuncImplImageFence);
+				statement("spvImageFence(", image_expr, ");");
+			}
 
 			// Handle problem cases with sign where we need signed min/max on a uint image for example.
 			// It seems to work to cast the texture type itself, even if it is probably wildly outside of spec,
@@ -13561,8 +13578,9 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 		if (check_discard)
 		{
 			exp += " : ";
+			// MGL: in the type the atomic returns, before any bitcast back
 			if (strcmp(op, "atomic_store") != 0)
-				exp += join(type_to_glsl(get<SPIRType>(result_type)), "{}");
+				exp += join(type_to_glsl(expected_type != type.basetype ? remapped_type : get<SPIRType>(result_type)), "{}");
 			else
 				exp += "((void)0)";
 			exp += ")";
@@ -14977,6 +14995,17 @@ string CompilerMSL::to_function_args(const TextureFunctionArguments &args, bool 
 		if (sampling_type_needs_f32_conversion(dref_type))
 			dref_expr = convert_to_f32(dref_expr, 1);
 
+		// MGL: a fixed-point depth texture compares against a reference clamped to [0, 1]
+		{
+			string param = texture_param_expression(img);
+			if (!param.empty())
+			{
+				add_typedef_line("static inline float spvDrefClamp(float d, constant spvTexParam& p) { "
+				                 "return (p.border & 1024u) != 0u ? saturate(d) : d; }");
+				dref_expr = join("spvDrefClamp(", dref_expr, ", ", param, ")");
+			}
+		}
+
 		farg_str += dref_expr;
 
 		if (msl_options.is_macos() && (grad_x || grad_y))
@@ -15407,6 +15436,62 @@ static string sparse_zero_texel(const SPIRType &img, const string &type_name, ui
 	return join(type_name, "(0, 0, 0, 1)");
 }
 
+// MGL: true when coord names no texel of the storage image
+string CompilerMSL::image_bounds_guard(uint32_t img, uint32_t coord)
+{
+	if (!msl_options.image_bounds_guards || !coord)
+		return "";
+
+	auto &type = expression_type(img);
+	if (type.basetype != SPIRType::Image || type.image.sampled != 2 || type.image.dim == DimBuffer ||
+	    type.image.dim == DimSubpassData || is_ms_storage_layers(get<SPIRType>(type.self)))
+		return "";
+
+	auto *var = maybe_get_backing_variable(img);
+	if (var && interlocked_resources.count(var->self))
+		return "";
+
+	string t = to_expression(img);
+	string c = join("(", to_enclosed_expression(coord), ")");
+	auto &ct = expression_type(coord);
+	auto comp = [&](uint32_t i) { return ct.vecsize == 1 ? join("uint", c) : join("uint(", c, ".", "xyzw"[i], ")"); };
+	string g = join(comp(0), " >= ", t, ".get_width()");
+	bool arrayed = type.image.arrayed;
+
+	switch (type.image.dim)
+	{
+	case Dim1D:
+		if (arrayed && ct.vecsize > 1)
+			g += join(" || ", comp(1), " >= ", t, ".get_array_size()");
+		break;
+	case Dim2D:
+	case DimRect:
+	case DimCube:
+		if (ct.vecsize > 1)
+			g += join(" || ", comp(1), " >= ", t, ".get_height()");
+		if (arrayed && type.image.dim != DimCube && ct.vecsize > 2)
+			g += join(" || ", comp(2), " >= ", t, ".get_array_size()");
+		break;
+	case Dim3D:
+		if (ct.vecsize > 2)
+			g += join(" || ", comp(1), " >= ", t, ".get_height() || ", comp(2), " >= ", t, ".get_depth()");
+		break;
+	default:
+		return "";
+	}
+	return join("(", g, ")");
+}
+
+// MGL: true when a write or atomic on the storage image texel is to be dropped
+string CompilerMSL::storage_image_skip(uint32_t img, uint32_t coord)
+{
+	string a = image_bounds_guard(img, coord), b = sparse_image_guard(img, coord);
+
+	if (a.empty() || b.empty())
+		return a.empty() ? b : a;
+	return join("(", a, " || ", b, ")");
+}
+
 // MGL: true when the storage image texel at coord sits on an uncommitted page
 string CompilerMSL::sparse_image_guard(uint32_t img, uint32_t coord)
 {
@@ -15467,6 +15552,39 @@ void CompilerMSL::add_texture_param_typedefs()
 		used_texture_params = true;
 		force_recompile();
 	}
+}
+
+// MGL: how much of a filter's footprint lies inside the clamp-to-border axes,
+// at the level or levels the lod picks
+void CompilerMSL::add_spv_border_cover()
+{
+	add_typedef_line("static inline float spvBorderAxis(float c, float n, bool lin, bool pix) "
+	                 "{ float u = pix ? c : c * n; if (!lin) return (u >= 0.0 && u < n) ? 1.0 : 0.0; "
+	                 "u -= 0.5; float i0 = floor(u); float f = u - i0; "
+	                 "return ((i0 >= 0.0 && i0 < n) ? 1.0 - f : 0.0) + ((i0 + 1.0 >= 0.0 && i0 + 1.0 < n) ? f : 0.0); }");
+	add_typedef_line("static inline float spvBorderCover(constant spvTexParam& p, float3 c, float3 sz, bool lin, "
+	                 "bool pix) { float k = 1.0; if ((p.border & 1u) != 0u) k *= spvBorderAxis(c.x, sz.x, lin, pix); "
+	                 "if ((p.border & 2u) != 0u) k *= spvBorderAxis(c.y, sz.y, lin, pix); "
+	                 "if ((p.border & 4u) != 0u) k *= spvBorderAxis(c.z, sz.z, lin, pix); return k; }");
+	add_typedef_line("static inline float spvBorderK(constant spvTexParam& p, float3 c, float3 sz, float lod, "
+	                 "float levels) { bool pix = (p.border & 512u) != 0u; "
+	                 "if (lod <= 0.0) return spvBorderCover(p, c, sz, (p.border & 16u) != 0u, pix); "
+	                 "bool lin = (p.border & 32u) != 0u; uint mip = (p.border >> 6) & 3u; "
+	                 "float l = mip == 0u ? 0.0 : clamp(lod, 0.0, max(levels - 1.0, 0.0)); "
+	                 "float l0 = mip == 1u ? floor(l + 0.5) : floor(l); "
+	                 "float k = spvBorderCover(p, c, max(floor(sz / exp2(l0)), float3(1.0)), lin, pix); "
+	                 "if (mip == 2u && l0 + 1.0 <= levels - 1.0) k = mix(k, spvBorderCover(p, c, "
+	                 "max(floor(sz / exp2(l0 + 1.0)), float3(1.0)), lin, pix), l - l0); return k; }");
+	// the GL compare function, NEVER to ALWAYS as 0 to 7, against a depth
+	add_typedef_line("static inline float spvDrefCompare(constant spvTexParam& p, float r, float d) "
+	                 "{ switch (p.pad.x & 7u) { case 0u: return 0.0; case 1u: return float(r < d); "
+	                 "case 2u: return float(r == d); case 3u: return float(r <= d); case 4u: return float(r > d); "
+	                 "case 5u: return float(r != d); case 6u: return float(r >= d); default: return 1.0; } }");
+	// against the border depth, and against the 0 Metal's border holds; both it
+	// and the reference clamped for a fixed-point format
+	add_typedef_line("static inline float2 spvDrefBorder(constant spvTexParam& p, float r) { float b = "
+	                 "as_type<float4>(p.borderBits).x; if ((p.border & 1024u) != 0u) { r = saturate(r); b = saturate(b); } "
+	                 "return float2(spvDrefCompare(p, r, b), spvDrefCompare(p, r, 0.0)); }");
 }
 
 string CompilerMSL::to_texture_op(const Instruction &i, bool sparse, bool *forward,
@@ -15569,25 +15687,11 @@ string CompilerMSL::to_texture_op(const Instruction &i, bool sparse, bool *forwa
 				// MGL: sampled against a transparent black border, plus the border
 				// colour by how much of the filter footprint fell outside, which
 				// is exact for any linear filter
-				add_typedef_line("static inline float spvBorderAxis(float c, float n, bool lin, bool pix) "
-				                 "{ float u = pix ? c : c * n; if (!lin) return (u >= 0.0 && u < n) ? 1.0 : 0.0; "
-				                 "u -= 0.5; float i0 = floor(u); float f = u - i0; "
-				                 "return ((i0 >= 0.0 && i0 < n) ? 1.0 - f : 0.0) + ((i0 + 1.0 >= 0.0 && i0 + 1.0 < n) ? f : 0.0); }");
-				add_typedef_line("static inline float spvBorderCover(constant spvTexParam& p, float3 c, float3 sz, bool lin, "
-				                 "bool pix) { float k = 1.0; if ((p.border & 1u) != 0u) k *= spvBorderAxis(c.x, sz.x, lin, pix); "
-				                 "if ((p.border & 2u) != 0u) k *= spvBorderAxis(c.y, sz.y, lin, pix); "
-				                 "if ((p.border & 4u) != 0u) k *= spvBorderAxis(c.z, sz.z, lin, pix); return k; }");
+				add_spv_border_cover();
 				add_typedef_line("template<typename T> inline vec<T, 4> spvTexBorderF(vec<T, 4> v, constant spvTexParam& p, "
 				                 "float3 c, float3 sz, float lod, float levels) { if ((p.border & 7u) == 0u) return v; "
-				                 "bool pix = (p.border & 512u) != 0u; float k; "
-				                 "if (lod <= 0.0) k = spvBorderCover(p, c, sz, (p.border & 16u) != 0u, pix); "
-				                 "else { bool lin = (p.border & 32u) != 0u; uint mip = (p.border >> 6) & 3u; "
-				                 "float l = mip == 0u ? 0.0 : clamp(lod, 0.0, max(levels - 1.0, 0.0)); "
-				                 "float l0 = mip == 1u ? floor(l + 0.5) : floor(l); "
-				                 "k = spvBorderCover(p, c, max(floor(sz / exp2(l0)), float3(1.0)), lin, pix); "
-				                 "if (mip == 2u && l0 + 1.0 <= levels - 1.0) k = mix(k, spvBorderCover(p, c, "
-				                 "max(floor(sz / exp2(l0 + 1.0)), float3(1.0)), lin, pix), l - l0); } "
-				                 "return vec<T, 4>(float4(v) + as_type<float4>(p.borderBits) * (1.0 - k)); }");
+				                 "return vec<T, 4>(float4(v) + as_type<float4>(p.borderBits) * "
+				                 "(1.0 - spvBorderK(p, c, sz, lod, levels))); }");
 
 				string tex = to_expression(img);
 				bool one_d = imgtype.image.dim == Dim1D, rect = imgtype.image.dim == DimRect;
@@ -15616,9 +15720,56 @@ string CompilerMSL::to_texture_op(const Instruction &i, bool sparse, bool *forwa
 		}
 	}
 
+	// MGL: a depth comparison outside takes the border colour's first
+	// component as the depth
+	if ((op == OpImageSampleDrefImplicitLod || op == OpImageSampleDrefExplicitLod) && !sparse &&
+	    (imgtype.image.dim == Dim2D || imgtype.image.dim == DimRect) && i.length >= 5)
+	{
+		string param = texture_param_expression(img);
+		if (!param.empty())
+		{
+			string tex = to_expression(img);
+			string c3 = join("float3(", to_enclosed_expression(ops[3]), ".xy, 0.5)");
+			string sz = join("float3(float(", tex, ".get_width()), float(", tex, ".get_height()), 1.0)");
+			bool rect = imgtype.image.dim == DimRect;
+			string levels = rect ? string("1.0") : join("float(", tex, ".get_num_mip_levels())");
+			string lod = "0.0";
+			if (rect)
+				lod = "0.0";
+			else if (op == OpImageSampleDrefExplicitLod)
+			{
+				if (i.length > 6 && (ops[5] & ImageOperandsLodMask))
+					lod = join("float(", to_expression(ops[6]), ")");
+			}
+			else if (get_execution_model() == ExecutionModelFragment)
+				lod = join(tex, ".calculate_unclamped_lod(", to_sampler_expression(img), ", ",
+				           to_enclosed_expression(ops[3]), ".xy)");
+			add_spv_border_cover();
+			add_typedef_line("static inline float spvTexBorderDref(float v, constant spvTexParam& p, float r, "
+			                 "float3 c, float3 sz, float lod, float levels) { if ((p.border & 3u) == 0u) return v; "
+			                 "float2 d = spvDrefBorder(p, r); return v + (d.x - d.y) * (1.0 - spvBorderK(p, c, sz, lod, levels)); }");
+			inner_expr = join("spvTexBorderDref(", inner_expr, ", ", param, ", float(", to_expression(ops[4]), "), ",
+			                  c3, ", ", sz, ", ", lod, ", ", levels, ")");
+		}
+	}
+
+	// MGL: texelFetch decodes sRGB even when the sampler skips decoding
+	if (op == OpImageFetch && !sparse && result_type.vecsize == 4 && result_type.basetype == SPIRType::Float &&
+	    imgtype.image.sampled == 1 && imgtype.image.dim != DimBuffer && !imgtype.image.depth)
+	{
+		string param = texture_param_expression(img);
+		if (!param.empty())
+		{
+			add_typedef_line("static inline float4 spvFetchDecode(float4 v, constant spvTexParam& p) "
+			                 "{ if ((p.border & 2048u) == 0u) return v; float3 c = v.rgb; "
+			                 "return float4(select(pow((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045), v.a); }");
+			inner_expr = join("spvFetchDecode(", inner_expr, ", ", param, ")");
+		}
+	}
+
 	// MGL: the same for each of a gather's four texels
-	if (op == OpImageGather && !sparse && result_type.vecsize == 4 && imgtype.image.dim == Dim2D &&
-	    !imgtype.image.depth && i.length >= 5)
+	if ((op == OpImageGather || op == OpImageDrefGather) && !sparse && result_type.vecsize == 4 &&
+	    imgtype.image.dim == Dim2D && (op == OpImageDrefGather || !imgtype.image.depth) && i.length >= 5)
 	{
 		string param = texture_param_expression(img);
 		if (!param.empty())
@@ -15646,18 +15797,32 @@ string CompilerMSL::to_texture_op(const Instruction &i, bool sparse, bool *forwa
 				}
 			}
 
+			if (op == OpImageDrefGather)
+				add_spv_border_cover();
+			add_typedef_line("template<typename T> inline vec<T, 4> spvGatherBorderAt(vec<T, 4> v, constant spvTexParam& p, "
+			                 "int2 sz, thread int2 *q, T bc) { for (int k = 0; k < 4; k++) "
+			                 "if ((((p.border & 1u) != 0u) && (q[k].x < 0 || q[k].x >= sz.x)) || "
+			                 "(((p.border & 2u) != 0u) && (q[k].y < 0 || q[k].y >= sz.y))) v[k] = bc; return v; }");
 			add_typedef_line("template<typename T, typename Tex> inline vec<T, 4> spvGatherBorder(vec<T, 4> v, "
 			                 "constant spvTexParam& p, Tex t, float2 c, int2 o0, int2 o1, int2 o2, int2 o3, uint comp, bool each) "
 			                 "{ if ((p.border & 3u) == 0u) return v; int2 sz = int2(t.get_width(), t.get_height()); "
 			                 "int2 b = int2(floor(c * float2(sz) - 0.5)); int n = each ? 0 : 1; "
 			                 "int2 q[4] = { b + int2(0, n) + o0, b + int2(n, n) + o1, b + int2(n, 0) + o2, b + o3 }; "
 			                 "T bc = as_type<vec<T, 4>>(p.borderBits)[comp & 3u]; "
-			                 "for (int k = 0; k < 4; k++) if ((((p.border & 1u) != 0u) && (q[k].x < 0 || q[k].x >= sz.x)) || "
-			                 "(((p.border & 2u) != 0u) && (q[k].y < 0 || q[k].y >= sz.y))) v[k] = bc; return v; }");
+			                 "return spvGatherBorderAt(v, p, sz, q, bc); }");
+			if (op == OpImageDrefGather)
+			add_typedef_line("template<typename T, typename Tex> inline vec<T, 4> spvGatherBorderDref(vec<T, 4> v, "
+			                 "constant spvTexParam& p, Tex t, float2 c, int2 o0, int2 o1, int2 o2, int2 o3, float r, bool each) "
+			                 "{ if ((p.border & 3u) == 0u) return v; int2 sz = int2(t.get_width(), t.get_height()); "
+			                 "int2 b = int2(floor(c * float2(sz) - 0.5)); int n = each ? 0 : 1; "
+			                 "int2 q[4] = { b + int2(0, n) + o0, b + int2(n, n) + o1, b + int2(n, 0) + o2, b + o3 }; "
+			                 "return spvGatherBorderAt(v, p, sz, q, T(spvDrefBorder(p, r).x)); }");
 
-			inner_expr = join("spvGatherBorder(", inner_expr, ", ", param, ", ", to_expression(img), ", ",
-			                  to_enclosed_expression(ops[3]), ".xy, ", off[0], ", ", off[1], ", ", off[2], ", ", off[3],
-			                  ", uint(", to_expression(ops[4]), "), ", each ? "true" : "false", ")");
+			bool dref = op == OpImageDrefGather;
+			inner_expr = join(dref ? "spvGatherBorderDref(" : "spvGatherBorder(", inner_expr, ", ", param, ", ",
+			                  to_expression(img), ", ", to_enclosed_expression(ops[3]), ".xy, ", off[0], ", ", off[1],
+			                  ", ", off[2], ", ", off[3], dref ? ", float(" : ", uint(", to_expression(ops[4]), "), ",
+			                  each ? "true" : "false", ")");
 		}
 	}
 
@@ -16139,8 +16304,18 @@ void CompilerMSL::emit_fixup()
 			// GL's point size matters only for point draws
 			statement("#if gl_MGLPoints");
 			if (shader_point_size)
-				statement("if (as_type<float>(spvRasterState.x) > 0.0)");
-			statement(builtin_to_glsl(BuiltInPointSize, StorageClassOutput), " = abs(as_type<float>(spvRasterState.x));");
+				statement("if (as_type<float>(spvRasterState[0].x) > 0.0)");
+			statement(builtin_to_glsl(BuiltInPointSize, StorageClassOutput), " = abs(as_type<float>(spvRasterState[0].x));");
+			// MGL: a point whose centre is outside the clip volume is gone (GL 4.6 13.7); one
+			// inside may reach past the viewport, which is widened by spvRasterState[1]
+			if (is_vertex_like_shader() && !qual_pos_var_name.empty())
+			{
+				statement("if (any(abs(", qual_pos_var_name, ".xy) > ", qual_pos_var_name, ".w))");
+				statement("    ", qual_pos_var_name, " = float4(2.0, 2.0, 2.0, 1.0);");
+				statement("else");
+				statement("    ", qual_pos_var_name, ".xy = ", qual_pos_var_name, ".xy * as_type<float2>(spvRasterState[1].xy) + as_type<float2>(spvRasterState[1].zw) * ",
+				          qual_pos_var_name, ".w;");
+			}
 			statement("#endif");
 		}
 		else if (needs_point_size_output && !writes_to_point_size)
@@ -16150,7 +16325,7 @@ void CompilerMSL::emit_fixup()
 		{
 			auto clip = builtin_to_glsl(BuiltInClipDistance, StorageClassOutput);
 			statement("for (uint spvClip = 0; spvClip < sizeof(", clip, ") / sizeof(float); spvClip++)");
-			statement("    if ((spvRasterState.y & (1u << spvClip)) == 0)");
+			statement("    if ((spvRasterState[0].y & (1u << spvClip)) == 0)");
 			statement("        ", clip, "[spvClip] = 1.0;");
 		}
 
@@ -17144,6 +17319,13 @@ string CompilerMSL::get_type_address_space(const SPIRType &type, uint32_t id, bo
 				else
 					addr_space = "device";
 			}
+			// MGL: Metal's backend compiler can stall for good on a vertex
+			// shader that indexes a constant-space block around subgroup
+			// operations; device space builds at once.
+			else if (get_execution_model() == ExecutionModelVertex &&
+			         std::find(ir.declared_capabilities.begin(), ir.declared_capabilities.end(),
+			                   CapabilityGroupNonUniform) != ir.declared_capabilities.end())
+				addr_space = "const device";
 			else
 				addr_space = "constant";
 		}
@@ -17514,7 +17696,7 @@ void CompilerMSL::entry_point_args_builtin(string &ep_args)
 	{
 		if (!ep_args.empty())
 			ep_args += ", ";
-		ep_args += join("constant uint2& spvRasterState [[buffer(", msl_options.raster_state_buffer_index, ")]]");
+		ep_args += join("constant uint4* spvRasterState [[buffer(", msl_options.raster_state_buffer_index, ")]]");
 	}
 
 	if (needs_frag_height_param())

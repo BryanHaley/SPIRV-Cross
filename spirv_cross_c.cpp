@@ -812,6 +812,10 @@ spvc_result spvc_compiler_options_set_uint(spvc_compiler_options options, spvc_c
 		options->msl.sparse_image_guards = value != 0;
 		break;
 
+	case SPVC_COMPILER_OPTION_MSL_IMAGE_BOUNDS_GUARDS:
+		options->msl.image_bounds_guards = value != 0;
+		break;
+
 	case SPVC_COMPILER_OPTION_MSL_FLOAT_TESS_FACTORS:
 		options->msl.float_tess_factors = value != 0;
 		break;
