@@ -826,7 +826,7 @@ std::string get_fp64_composite_prelude(FP64Mode mode, bool want_vectors, bool wa
 			// faceforward: dot(ref, i) < 0 ? n : -n
 			e.line("MGL_INL " + V + " " + P + "_faceforward" + std::to_string(n) + "(" + V + " nrm, " + V +
 			       " i, " + V + " ref) { return " + P + "_lt(" + P + "_dot" + std::to_string(n) +
-			       "(ref, i), " + e.lit(0.0f) + ") ? nrm : " + P + "_neg(nrm); }");
+			       "(ref, i), " + e.lit(0.0f) + ") ? " + V + "(nrm) : " + P + "_neg(nrm); }");
 			e.line("MGL_INL " + V + " " + P + "_refract" + std::to_string(n) + "(" + V + " i, " + V +
 			       " nrm, " + P + " eta) {");
 			e.line("    " + P + " d = " + P + "_dot" + std::to_string(n) + "(nrm, i);");
